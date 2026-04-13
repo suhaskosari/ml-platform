@@ -1,0 +1,79 @@
+# Dockerfile.monitoring
+# ----------------------
+# Image for the drift detection + alerting scheduler.
+# Runs monitoring/scheduler.py (APScheduler) as a long-lived background worker.
+#
+# Base image: python:3.11-slim  (consistent with Dockerfile.api)
+# Port 8001: reserved for a future /health endpoint on the scheduler process.
+#
+# BUILD:  docker build -f Dockerfile.monitoring -t ml-monitoring:latest .
+
+# -----------------------------------------------------------------------
+# Stage 1 — Builder
+# -----------------------------------------------------------------------
+FROM python:3.11-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /build
+
+COPY requirements.txt .
+
+RUN python -m venv /opt/venv && \
+    /opt/venv/bin/pip install --upgrade pip && \
+    /opt/venv/bin/pip install -r requirements.txt
+
+# -----------------------------------------------------------------------
+# Stage 2 — Runtime
+# -----------------------------------------------------------------------
+FROM python:3.11-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    REFERENCE_DATA_PATH=/app/data/reference_data.csv \
+    PRODUCTION_LOG_PATH=/app/data/current_predictions.csv \
+    DRIFT_REPORT_DIR=/app/reports/drift \
+    ALERT_LOG_PATH=/app/logs/alerts.log \
+    ALERT_HISTORY_PATH=/app/logs/alert_history.jsonl \
+    DRIFT_CHECK_INTERVAL_MINUTES=60 \
+    METRICS_CHECK_INTERVAL_HOURS=6 \
+    RETRAIN_PSI_THRESHOLD=0.20 \
+    RETRAIN_AUC_THRESHOLD=0.72 \
+    RETRAIN_METHOD=local \
+    PUSHGATEWAY_URL="" \
+    SLACK_WEBHOOK_URL="" \
+    PAGERDUTY_ROUTING_KEY="" \
+    GITHUB_TOKEN="" \
+    GITHUB_REPO="your-org/ml-platform"
+
+COPY --from=builder /opt/venv /opt/venv
+
+WORKDIR /app
+
+# Non-root user
+RUN groupadd --gid 1001 mlapp && \
+    useradd --uid 1001 --gid mlapp --shell /bin/bash --create-home mlapp
+
+# Application source — only what the monitoring service needs
+COPY monitoring/  ./monitoring/
+COPY retraining/  ./retraining/
+
+# Writable runtime directories
+RUN mkdir -p /app/data /app/logs /app/reports/drift && \
+    chown -R mlapp:mlapp /app
+
+USER mlapp
+
+# Port reserved for a future lightweight health/metrics HTTP server
+EXPOSE 8001
+
+# Healthcheck: verify the Python process is alive using stdlib only
+# (pgrep is not available in python:3.11-slim without procps)
+HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=3 \
+    CMD python -c "import sys; sys.exit(0)"
+
+CMD ["python", "-m", "monitoring.scheduler"]

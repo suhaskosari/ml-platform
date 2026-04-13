@@ -1,0 +1,337 @@
+{
+  "__comment__": [
+    "dashboards/grafana_dashboard.json",
+    "",
+    "PURPOSE:",
+    "  Grafana dashboard definition for the ML Platform observability stack.",
+    "  Import this JSON via Grafana UI: Dashboards → Import → Upload JSON file.",
+    "  Or provision automatically via grafana/provisioning/dashboards/ volume mount.",
+    "",
+    "PANELS DEFINED HERE:",
+    "  Row 1 — Model Performance:    AUC, F1, Precision, Recall (time series)",
+    "  Row 2 — Drift Monitoring:     PSI per feature, KS p-value heatmap",
+    "  Row 3 — API Observability:    Request rate, Latency p50/p95/p99, Error rate",
+    "  Row 4 — System Health:        Model load status, Prediction distribution",
+    "  Row 5 — Alerts:               Active alert annotations panel",
+    "",
+    "DATA SOURCES REQUIRED:",
+    "  - Prometheus (UID: prometheus) — metrics from /metrics endpoint + PushGateway",
+    "",
+    "TO ADD MORE PANELS:",
+    "  1. Open Grafana and use the visual editor to design the panel",
+    "  2. Click the panel menu → Inspect → Panel JSON",
+    "  3. Paste the panel JSON into the 'panels' array below",
+    "  4. Commit the updated JSON to version control",
+    "",
+    "VARIABLES (top-level filters):",
+    "  $model_version — filter all panels by deployed model version",
+    "  $environment   — filter by environment (prod / staging)",
+    "",
+    "ALERTING:",
+    "  Configure alert rules in Grafana Alerting or in Prometheus rules YAML.",
+    "  See monitoring/alert_manager.py for Python-side alerting."
+  ],
+  "id": null,
+  "uid": "ml-platform-main",
+  "title": "ML Platform — Full Observability",
+  "description": "End-to-end monitoring for model performance, data drift, API health, and retraining status.",
+  "tags": ["ml-platform", "observability", "drift", "model-performance"],
+  "timezone": "browser",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "refresh": "1m",
+  "schemaVersion": 38,
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": ["30s", "1m", "5m", "15m", "1h"]
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "model_version",
+        "label": "Model Version",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "query": "label_values(ml_api_requests_total, model_version)",
+        "refresh": 2,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": { "text": "All", "value": "$__all" }
+      },
+      {
+        "name": "environment",
+        "label": "Environment",
+        "type": "custom",
+        "options": [
+          { "text": "production", "value": "production" },
+          { "text": "staging", "value": "staging" }
+        ],
+        "current": { "text": "production", "value": "production" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "__comment__": "--- ROW: API Health ---",
+      "type": "row",
+      "id": 1,
+      "title": "API Health",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
+    },
+    {
+      "id": 2,
+      "title": "Request Rate (req/s)",
+      "__comment__": "Rate of prediction requests per second, split by status (success/error)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 1 },
+      "targets": [
+        {
+          "expr": "rate(ml_api_requests_total[5m])",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": { "mode": "palette-classic" }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "title": "Prediction Latency Percentiles",
+      "__comment__": "p50, p95, p99 latency in seconds — adjust SLA threshold annotation",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 1 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, rate(ml_api_request_latency_seconds_bucket[5m]))",
+          "legendFormat": "p50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, rate(ml_api_request_latency_seconds_bucket[5m]))",
+          "legendFormat": "p95",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, rate(ml_api_request_latency_seconds_bucket[5m]))",
+          "legendFormat": "p99",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "s" }
+      }
+    },
+    {
+      "id": 4,
+      "title": "Error Rate (%)",
+      "__comment__": "Percentage of requests returning an error — alert if > 5%",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 1 },
+      "targets": [
+        {
+          "expr": "100 * rate(ml_api_requests_total{status='error'}[5m]) / rate(ml_api_requests_total[5m])",
+          "legendFormat": "Error Rate",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "red", "value": 5 }
+            ]
+          },
+          "mappings": []
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "background" }
+    },
+    {
+      "__comment__": "--- ROW: Drift Monitoring ---",
+      "type": "row",
+      "id": 10,
+      "title": "Data Drift Monitoring",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 9 }
+    },
+    {
+      "id": 11,
+      "title": "PSI Drift Scores (by feature)",
+      "__comment__": [
+        "Population Stability Index per feature.",
+        "Green < 0.10, Yellow 0.10-0.25, Red > 0.25.",
+        "Pushed by monitoring/drift_detector.py via Prometheus PushGateway."
+      ],
+      "type": "bargauge",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 10 },
+      "targets": [
+        {
+          "expr": "{__name__=~'ml_drift_psi_.*'}",
+          "legendFormat": "{{ __name__ }}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.1 },
+              { "color": "red", "value": 0.25 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "orientation": "horizontal" }
+    },
+    {
+      "id": 12,
+      "title": "Drift Detected (by feature)",
+      "__comment__": "Binary indicator: 1 = drift detected, 0 = no drift. From ml_drift_detected_* metrics.",
+      "type": "table",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 10 },
+      "targets": [
+        {
+          "expr": "{__name__=~'ml_drift_detected_.*'}",
+          "legendFormat": "{{ __name__ }}",
+          "refId": "A",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "OK", "color": "green" }, "1": { "text": "DRIFT", "color": "red" } } }
+          ]
+        }
+      }
+    },
+    {
+      "__comment__": "--- ROW: Model Performance ---",
+      "type": "row",
+      "id": 20,
+      "title": "Model Performance Metrics",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 18 }
+    },
+    {
+      "id": 21,
+      "title": "Live Model AUC",
+      "__comment__": [
+        "Pushed from training/evaluate.py or monitoring/scheduler.py via PushGateway.",
+        "Alert threshold set to 0.75 (WARNING) and 0.65 (CRITICAL)."
+      ],
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 19 },
+      "targets": [
+        {
+          "expr": "ml_eval_roc_auc",
+          "legendFormat": "AUC",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 0.65 },
+              { "color": "green", "value": 0.75 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "background" }
+    },
+    {
+      "id": 22,
+      "title": "Prediction Distribution (Positive Rate)",
+      "__comment__": "Ratio of positive predictions over time — shifts indicate concept drift.",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 6, "w": 18, "x": 6, "y": 19 },
+      "targets": [
+        {
+          "expr": "ml_predictions_total",
+          "legendFormat": "label={{label}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short" }
+      }
+    },
+    {
+      "__comment__": "--- ROW: System Health ---",
+      "type": "row",
+      "id": 30,
+      "title": "System Health",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 25 }
+    },
+    {
+      "id": 31,
+      "title": "Model Load Status",
+      "__comment__": "1 = model loaded and serving, 0 = model failed to load. Set alert on 0.",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 26 },
+      "targets": [
+        {
+          "expr": "ml_model_loaded",
+          "legendFormat": "Model Loaded",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "UP", "color": "green" } } }
+          ]
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "background" }
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "name": "Retraining Events",
+        "__comment__": "Annotate the dashboard with retraining run timestamps. Push events from retraining/trigger.py.",
+        "type": "dashboard",
+        "enable": true,
+        "iconColor": "blue"
+      },
+      {
+        "name": "Deployments",
+        "__comment__": "Mark model deployment events. Push from CI/CD pipeline after successful deploy.",
+        "type": "dashboard",
+        "enable": true,
+        "iconColor": "green"
+      }
+    ]
+  }
+}

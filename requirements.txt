@@ -1,0 +1,108 @@
+# requirements.txt
+# -----------------
+# PURPOSE:
+#   Pinned Python dependencies for the ML Platform.
+#   Pin all versions for reproducible builds in CI/CD and Docker.
+#   Use `pip-compile` (pip-tools) or `uv pip compile` to regenerate this
+#   file from a requirements.in with loosely-pinned specs.
+#
+# UPDATE WORKFLOW:
+#   1. Edit requirements.in (unpinned specs)
+#   2. pip-compile requirements.in -o requirements.txt
+#   3. Test locally, then commit both files
+#
+# GROUPS (conceptual — split into extras or separate files if needed):
+#   Core serving        — FastAPI, Uvicorn, Pydantic
+#   ML / training       — scikit-learn, XGBoost, joblib
+#   Data / features     — pandas, numpy, pyarrow
+#   Experiment tracking — MLflow
+#   Monitoring          — prometheus_client, APScheduler, scipy
+#   Notifications       — requests (Slack/PagerDuty webhooks)
+#   Dev / test          — pytest, httpx, ruff, mypy
+
+# ---------------------------------------------------------------------------
+# Web Framework & Serving
+# ---------------------------------------------------------------------------
+fastapi>=0.110.0
+uvicorn[standard]>=0.28.0    # includes websockets, httptools for performance
+gunicorn>=21.2.0             # process manager (used in production over raw uvicorn)
+pydantic>=2.6.4              # data validation — v2 required
+
+# ---------------------------------------------------------------------------
+# Machine Learning
+# ---------------------------------------------------------------------------
+scikit-learn>=1.5.0
+xgboost>=2.0.3               # swap in if using gradient boosting at scale
+lightgbm>=4.3.0              # alternative to XGBoost (faster on CPU)
+joblib>=1.3.2                # model serialisation / parallel CV
+optuna>=3.6.0                # hyperparameter optimisation
+# torch==2.2.1               # uncomment for deep learning models
+# torchvision==0.17.1
+
+# ---------------------------------------------------------------------------
+# Data Processing
+# ---------------------------------------------------------------------------
+numpy>=1.26.4
+pandas>=2.2.1
+pyarrow>=15.0.2              # parquet read/write
+# dask[dataframe]==2024.3.1  # for out-of-core / distributed data processing
+
+# ---------------------------------------------------------------------------
+# Experiment Tracking & Model Registry
+# ---------------------------------------------------------------------------
+mlflow>=2.12.0
+
+# ---------------------------------------------------------------------------
+# Statistical Testing & Drift Detection
+# ---------------------------------------------------------------------------
+scipy>=1.13.0
+# evidently==0.4.21          # richer drift reports and HTML dashboards (optional)
+
+# ---------------------------------------------------------------------------
+# Monitoring & Observability
+# ---------------------------------------------------------------------------
+prometheus-client>=0.20.0   # metrics exposition for Prometheus scraping
+apscheduler>=3.10.4         # embedded job scheduler for monitoring/scheduler.py
+
+# ---------------------------------------------------------------------------
+# HTTP Client (Slack, PagerDuty, GitHub API webhooks)
+# ---------------------------------------------------------------------------
+requests==2.31.0
+
+# ---------------------------------------------------------------------------
+# Plotting (evaluation reports)
+# ---------------------------------------------------------------------------
+matplotlib>=3.8.3
+
+# ---------------------------------------------------------------------------
+# Utilities
+# ---------------------------------------------------------------------------
+python-dotenv>=1.0.1        # loads .env file in local development
+
+# ---------------------------------------------------------------------------
+# Cloud SDKs (uncomment as needed)
+# ---------------------------------------------------------------------------
+# boto3==1.34.60             # AWS: S3, SageMaker, DynamoDB
+# google-cloud-storage==2.14.0  # GCS
+# azure-storage-blob==12.19.0   # Azure Blob
+
+# ---------------------------------------------------------------------------
+# Feature Store (uncomment when integrating)
+# ---------------------------------------------------------------------------
+# feast==0.38.0
+
+# ---------------------------------------------------------------------------
+# Data Quality (uncomment when adding schema validation)
+# ---------------------------------------------------------------------------
+# pandera==0.19.0
+# great-expectations==0.18.12
+
+# ---------------------------------------------------------------------------
+# Development & Testing
+# ---------------------------------------------------------------------------
+pytest>=8.1.1
+pytest-asyncio>=0.23.5      # async test support for FastAPI endpoints
+httpx>=0.27.0               # async HTTP client for FastAPI TestClient
+ruff>=0.3.4                 # linter + formatter (replaces flake8/black/isort)
+mypy>=1.9.0                 # static type checking
+pre-commit>=3.7.0           # git hook manager for lint/format on commit

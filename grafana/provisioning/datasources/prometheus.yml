@@ -1,0 +1,23 @@
+# grafana/provisioning/datasources/prometheus.yml
+# ------------------------------------------------
+# Grafana datasource auto-provisioning.
+# Grafana reads all YAML files under /etc/grafana/provisioning/datasources/
+# on startup and creates the listed datasources automatically — no manual
+# "Add datasource" step needed in the UI.
+#
+# After the stack starts:
+#   1. Open http://localhost:3000  (admin / admin)
+#   2. Go to Connections → Data Sources — Prometheus is already there
+#   3. Import dashboards/grafana_dashboard.json via Dashboards → Import
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy          # Grafana backend proxies requests to Prometheus
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false        # prevent accidental UI changes
+    jsonData:
+      timeInterval: "15s"  # matches global.scrape_interval in prometheus.yml

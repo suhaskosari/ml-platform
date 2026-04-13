@@ -1,0 +1,356 @@
+# .github/workflows/retrain_deploy.yml
+# -----------------------------------------------------------------------
+# PURPOSE:
+#   CI/CD pipeline for automated model retraining and deployment.
+#   Triggered by:
+#     1. workflow_dispatch  — manual trigger or from retraining/trigger.py
+#     2. schedule           — weekly retraining (every Sunday at 02:00 UTC)
+#     3. push to main       — runs evaluation and redeploys if model exists
+#
+# PIPELINE STAGES:
+#   [generate-data] → [train] → [evaluate] → [build] → [deploy-staging]
+#                                                    → [deploy-production]  (manual approval)
+#
+# SECRETS REQUIRED (set in GitHub repo → Settings → Secrets):
+#   DOCKER_USERNAME        — Docker Hub or registry username
+#   DOCKER_PASSWORD        — Docker Hub token / ECR credentials
+#   MLFLOW_TRACKING_URI    — MLflow server URL
+#   SLACK_WEBHOOK_URL      — Slack incoming webhook for pipeline notifications
+#   KUBECONFIG_BASE64      — base64-encoded kubeconfig for kubectl deployments
+#   AWS_ACCESS_KEY_ID      — for S3 artifact storage (optional)
+#   AWS_SECRET_ACCESS_KEY  — for S3 artifact storage (optional)
+#
+# WHAT TO CUSTOMISE:
+#   - IMAGE_NAME: change to your container registry path
+#   - deploy steps: adapt to your platform (EKS, GKE, Azure AKS, Heroku, etc.)
+#   - evaluation gate thresholds: match your SLAs
+# -----------------------------------------------------------------------
+
+name: Retrain & Deploy ML Model
+
+on:
+  # Manual trigger (also called by retraining/trigger.py via GitHub API)
+  workflow_dispatch:
+    inputs:
+      trigger_reason:
+        description: "Reason for triggering retraining"
+        required: false
+        default: "manual"
+      triggered_at:
+        description: "ISO timestamp of trigger event"
+        required: false
+        default: ""
+      skip_data_generation:
+        description: "Skip data generation (use existing data)"
+        type: boolean
+        required: false
+        default: false
+
+  # Weekly scheduled retraining — every Sunday at 02:00 UTC
+  schedule:
+    - cron: "0 2 * * 0"
+
+  # Re-evaluate and redeploy on pushes to main (if model artifacts exist)
+  push:
+    branches: [main]
+    paths:
+      - "training/**"
+      - "serving/**"
+      - "monitoring/**"
+      - "requirements.txt"
+      - "Dockerfile.api"
+
+env:
+  PYTHON_VERSION: "3.11"
+  IMAGE_NAME: ${{ secrets.DOCKER_USERNAME }}/ml-platform-api
+  # Evaluation gate — fail the pipeline if below this AUC
+  MIN_AUC: "0.70"
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Job 1: Generate / refresh training data
+  # -------------------------------------------------------------------------
+  generate-data:
+    name: Generate Training Data
+    runs-on: ubuntu-latest
+    # Skip if manually requested
+    if: ${{ github.event.inputs.skip_data_generation != 'true' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate synthetic training data
+        run: python -m data.generate_data
+        env:
+          DATA_DIR: data/processed
+          # TODO: set AWS_* credentials and DATA_DIR to an S3 URI for real data
+
+      - name: Upload data artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: training-data
+          path: data/processed/
+          retention-days: 7
+
+  # -------------------------------------------------------------------------
+  # Job 2: Train the model
+  # -------------------------------------------------------------------------
+  train:
+    name: Train Model
+    runs-on: ubuntu-latest
+    needs: [generate-data]
+    # Run even if generate-data was skipped (uses cached data)
+    if: always() && (needs.generate-data.result == 'success' || needs.generate-data.result == 'skipped')
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download data artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: training-data
+          path: data/processed/
+        continue-on-error: true  # OK if using pre-existing data
+
+      - name: Train model
+        run: python -m training.train
+        env:
+          DATA_DIR: data/processed
+          MODEL_DIR: models
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+          MLFLOW_EXPERIMENT: ml-platform-ci
+          # Disable MLflow tracking if not configured (CI without MLflow)
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI || 'file:///tmp/mlruns' }}
+
+      - name: Upload model artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-artifact
+          path: models/
+          retention-days: 30
+
+  # -------------------------------------------------------------------------
+  # Job 3: Evaluate the trained model (deployment gate)
+  # -------------------------------------------------------------------------
+  evaluate:
+    name: Evaluate Model (Deployment Gate)
+    runs-on: ubuntu-latest
+    needs: [train]
+
+    outputs:
+      model_version: ${{ steps.get_version.outputs.model_version }}
+      auc_passed: ${{ steps.gate.outputs.auc_passed }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download data artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: training-data
+          path: data/processed/
+
+      - name: Download model artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: model-artifact
+          path: models/
+
+      - name: Run evaluation
+        run: python -m training.evaluate
+        env:
+          DATA_DIR: data/processed
+          MODEL_DIR: models
+          REPORTS_DIR: reports
+          MODEL_VERSION: latest
+
+      - name: Parse evaluation report
+        id: gate
+        run: |
+          REPORT=$(find reports -name "evaluation_report.json" | sort | tail -1)
+          AUC=$(python -c "import json; d=json.load(open('$REPORT')); print(d['roc_auc'])")
+          echo "ROC-AUC: $AUC"
+          if python -c "exit(0 if float('$AUC') >= float('${{ env.MIN_AUC }}') else 1)"; then
+            echo "auc_passed=true" >> $GITHUB_OUTPUT
+            echo "✅ AUC gate passed: $AUC >= ${{ env.MIN_AUC }}"
+          else
+            echo "auc_passed=false" >> $GITHUB_OUTPUT
+            echo "❌ AUC gate FAILED: $AUC < ${{ env.MIN_AUC }}"
+            exit 1
+          fi
+
+      - name: Get model version
+        id: get_version
+        run: |
+          VERSION=$(ls models/ | sort | tail -1)
+          echo "model_version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Upload evaluation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: evaluation-report
+          path: reports/
+
+  # -------------------------------------------------------------------------
+  # Job 4: Build and push Docker images
+  # -------------------------------------------------------------------------
+  build:
+    name: Build & Push Docker Images
+    runs-on: ubuntu-latest
+    needs: [evaluate]
+    if: needs.evaluate.outputs.auc_passed == 'true'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download model artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: model-artifact
+          path: models/
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push API image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile.api
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ needs.evaluate.outputs.model_version }}
+            ${{ env.IMAGE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            MODEL_VERSION=${{ needs.evaluate.outputs.model_version }}
+
+      - name: Build and push Monitoring image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile.monitoring
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_USERNAME }}/ml-platform-monitoring:${{ needs.evaluate.outputs.model_version }}
+            ${{ secrets.DOCKER_USERNAME }}/ml-platform-monitoring:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # -------------------------------------------------------------------------
+  # Job 5: Deploy to staging
+  # -------------------------------------------------------------------------
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [build, evaluate]
+    environment: staging  # GitHub environment with protection rules
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        run: |
+          echo "${{ secrets.KUBECONFIG_BASE64 }}" | base64 -d > /tmp/kubeconfig
+          echo "KUBECONFIG=/tmp/kubeconfig" >> $GITHUB_ENV
+        # TODO: replace with your cloud provider's auth action
+        # e.g., aws-actions/configure-aws-credentials + eks update-kubeconfig
+
+      - name: Deploy to staging namespace
+        run: |
+          # TODO: replace with your deployment method (Helm, kustomize, kubectl apply)
+          # Example with kubectl:
+          # kubectl set image deployment/ml-api \
+          #   api=${{ env.IMAGE_NAME }}:${{ needs.evaluate.outputs.model_version }} \
+          #   -n staging
+          echo "Deploy ${{ env.IMAGE_NAME }}:${{ needs.evaluate.outputs.model_version }} → staging"
+          echo "TODO: configure kubectl / Helm deploy steps"
+
+      - name: Smoke test staging
+        run: |
+          # TODO: run integration / smoke tests against staging endpoint
+          # Example:
+          # STAGING_URL=$(kubectl get svc ml-api -n staging -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          # curl -f http://$STAGING_URL/health
+          echo "TODO: add staging smoke test (curl /health, sample prediction)"
+
+      - name: Notify Slack — staging deployed
+        if: always()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          STATUS="${{ job.status }}"
+          COLOR=$([ "$STATUS" = "success" ] && echo "#36a64f" || echo "#ff0000")
+          curl -s -X POST "$SLACK_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d "{\"attachments\":[{\"color\":\"$COLOR\",\"title\":\"ML Platform — Staging Deploy ($STATUS)\",\"text\":\"Model: ${{ needs.evaluate.outputs.model_version }}\"}]}"
+
+  # -------------------------------------------------------------------------
+  # Job 6: Deploy to production (requires manual approval)
+  # -------------------------------------------------------------------------
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [deploy-staging, evaluate]
+    environment: production  # requires reviewers in GitHub Environments settings
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy to production namespace
+        run: |
+          # TODO: mirror the staging deploy steps above, targeting production namespace
+          echo "Deploy ${{ env.IMAGE_NAME }}:${{ needs.evaluate.outputs.model_version }} → production"
+          echo "TODO: configure production deployment"
+
+      - name: Update model version annotation in Grafana
+        run: |
+          # TODO: push a Grafana annotation to mark the deployment event
+          # POST /api/annotations to your Grafana instance
+          echo "TODO: POST Grafana deployment annotation"
+
+      - name: Notify Slack — production deployed
+        if: always()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          STATUS="${{ job.status }}"
+          COLOR=$([ "$STATUS" = "success" ] && echo "#36a64f" || echo "#ff0000")
+          curl -s -X POST "$SLACK_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d "{\"attachments\":[{\"color\":\"$COLOR\",\"title\":\"ML Platform — PRODUCTION Deploy ($STATUS)\",\"text\":\"Model: ${{ needs.evaluate.outputs.model_version }}, Trigger: ${{ github.event.inputs.trigger_reason || 'scheduled' }}\"}]}"

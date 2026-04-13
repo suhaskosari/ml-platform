@@ -1,0 +1,177 @@
+# docker-compose.yml
+# -------------------
+# Five-service ML Platform stack for local development.
+#
+# SERVICES        PORT    PURPOSE
+# mlflow          5000    Experiment tracking + model registry (SQLite backend)
+# api             8000    FastAPI churn prediction (built from Dockerfile.api)
+# monitoring      8001    Drift scheduler / alert writer (Dockerfile.monitoring)
+# prometheus      9090    Metrics scraping — polls api:8000/metrics every 15s
+# grafana         3000    Dashboards, auto-provisioned with Prometheus datasource
+#
+# USAGE:
+#   docker compose up --build -d          # start everything
+#   docker compose logs -f api            # tail API logs
+#   docker compose logs -f monitoring     # tail drift/alert logs
+#   docker compose down                   # stop (keeps volumes)
+#   docker compose down -v                # stop + wipe named volumes
+
+networks:
+  ml-platform:
+    driver: bridge
+
+volumes:
+  mlflow-data:       # MLflow SQLite DB + artifacts (fresh schema, version-safe)
+  prometheus-data:   # Prometheus TSDB — survives container restarts
+  grafana-data:      # Grafana user data, dashboards, alerts
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # MLflow — experiment tracking + model registry
+  # Bind-mounts ./mlflow.db (SQLite) and ./mlruns (artifacts) from the host
+  # so data persists and is readable by local tooling without docker exec.
+  # ---------------------------------------------------------------------------
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.10.0
+    container_name: ml-mlflow
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow-data:/mlflow                # named volume avoids schema-version conflicts
+    command: >
+      mlflow server
+      --backend-store-uri sqlite:////mlflow/mlflow.db
+      --default-artifact-root /mlflow/artifacts
+      --host 0.0.0.0
+      --port 5000
+    networks:
+      - ml-platform
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # API — FastAPI model serving
+  # Mounts ./models (read-only) and ./data (read-only) from the host so the
+  # container always uses the latest locally-trained artifact without a rebuild.
+  # ---------------------------------------------------------------------------
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: ml-api
+    ports:
+      - "8000:8000"
+    environment:
+      MODEL_DIR: /app/models
+      MODEL_VERSION: latest
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      DECISION_THRESHOLD: "0.5"
+      API_KEY: ""                        # set to a secret in production
+      PUSHGATEWAY_URL: ""                # not used in this stack
+    volumes:
+      - ./models:/app/models:ro          # churn_model.pkl — read-only in container
+      - ./data:/app/data:ro              # CSVs for ad-hoc reference
+    depends_on:
+      mlflow:
+        condition: service_started   # don't block on healthcheck; model loads from ./models
+    networks:
+      - ml-platform
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Monitoring — drift detection + file-based alerting (APScheduler)
+  # Port 8001 is reserved for a future /health or /metrics endpoint on the
+  # scheduler. The process currently runs as a background worker only.
+  # Mounts ./data (read-only) for reference/current CSVs, and ./logs + ./reports
+  # (read-write) so alert logs and drift reports are visible on the host.
+  # ---------------------------------------------------------------------------
+  monitoring:
+    build:
+      context: .
+      dockerfile: Dockerfile.monitoring
+    container_name: ml-monitoring
+    ports:
+      - "8001:8001"
+    environment:
+      REFERENCE_DATA_PATH: /app/data/reference_data.csv
+      PRODUCTION_LOG_PATH: /app/data/current_predictions.csv
+      DRIFT_REPORT_DIR: /app/reports/drift
+      ALERT_LOG_PATH: /app/logs/alerts.log
+      ALERT_HISTORY_PATH: /app/logs/alert_history.jsonl
+      DRIFT_CHECK_INTERVAL_MINUTES: "60"
+      METRICS_CHECK_INTERVAL_HOURS: "6"
+      RETRAIN_PSI_THRESHOLD: "0.20"
+      PUSHGATEWAY_URL: ""                # no pushgateway in this stack
+    volumes:
+      - ./data:/app/data:ro
+      - ./logs:/app/logs
+      - ./reports:/app/reports
+    networks:
+      - ml-platform
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Prometheus — metrics scraping
+  # Reads ./prometheus/prometheus.yml which configures a 15s scrape of
+  # api:8000/metrics. Data is stored in a named volume so TSDB survives restarts.
+  # ---------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: ml-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+      - "--web.enable-lifecycle"
+    depends_on:
+      - api
+    networks:
+      - ml-platform
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Grafana — dashboards and alerting
+  # Auto-provisioned with Prometheus as the default datasource via
+  # ./grafana/provisioning/datasources/prometheus.yml.
+  # Login: admin / admin  (change GF_SECURITY_ADMIN_PASSWORD in production)
+  # ---------------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: ml-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_DOMAIN: localhost
+      GF_AUTH_BASIC_ENABLED: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+      GF_SECURITY_ADMIN_PASSWORD__FILE: ""
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+    networks:
+      - ml-platform
+    restart: unless-stopped

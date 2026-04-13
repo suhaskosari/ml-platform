@@ -1,0 +1,34 @@
+# prometheus/prometheus.yml
+# --------------------------
+# Prometheus scrape configuration for the ML Platform.
+#
+# Scrape targets:
+#   ml-api    — FastAPI /metrics endpoint (prometheus_client)
+#               Exposes: request count, latency histogram, prediction distribution,
+#               model load status gauge
+#
+# All container names resolve via Docker's internal DNS on the ml-platform network.
+# Interval: 15s  (matches docker-compose prometheus command flags)
+
+global:
+  scrape_interval: 15s        # how often to scrape each target
+  evaluation_interval: 15s    # how often to evaluate alerting rules
+  scrape_timeout: 10s
+
+scrape_configs:
+
+  # FastAPI model serving — prometheus_client metrics at /metrics
+  - job_name: "ml-api"
+    static_configs:
+      - targets: ["api:8000"]
+    metrics_path: "/metrics"
+    # Relabel the instance label to something human-readable in Grafana
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+        replacement: "ml-api"
+
+  # Prometheus itself — useful for monitoring the monitoring system
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]

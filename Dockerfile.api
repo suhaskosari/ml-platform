@@ -1,0 +1,81 @@
+# Dockerfile.api
+# ---------------
+# Multi-stage build for the FastAPI churn prediction API.
+#
+# Stage 1 (builder): installs all Python deps into /opt/venv
+# Stage 2 (runtime): copies only the venv + app source; runs as non-root user
+#
+# Base image: python:3.11-slim  (Debian Bookworm, ~130 MB)
+# Final image size target: ~600 MB (includes scikit-learn + mlflow)
+#
+# BUILD:   docker build -f Dockerfile.api -t ml-api:latest .
+# RUN:     docker run -p 8000:8000 -v $(pwd)/models:/app/models:ro ml-api:latest
+
+# -----------------------------------------------------------------------
+# Stage 1 — Builder
+# -----------------------------------------------------------------------
+FROM python:3.11-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /build
+
+# Copy requirements first — Docker caches this layer when requirements.txt is unchanged
+COPY requirements.txt .
+
+# Install all deps into an isolated venv so Stage 2 gets a clean copy
+RUN python -m venv /opt/venv && \
+    /opt/venv/bin/pip install --upgrade pip && \
+    /opt/venv/bin/pip install -r requirements.txt
+
+# -----------------------------------------------------------------------
+# Stage 2 — Runtime (no build tools, smaller attack surface)
+# -----------------------------------------------------------------------
+FROM python:3.11-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    MODEL_DIR=/app/models \
+    MODEL_VERSION=latest \
+    DECISION_THRESHOLD=0.5 \
+    API_KEY="" \
+    MLFLOW_TRACKING_URI="http://mlflow:5000" \
+    PUSHGATEWAY_URL=""
+
+# Pull the fully-installed venv from the builder stage
+COPY --from=builder /opt/venv /opt/venv
+
+WORKDIR /app
+
+# Non-root user — never run application containers as root
+RUN groupadd --gid 1001 mlapp && \
+    useradd --uid 1001 --gid mlapp --shell /bin/bash --create-home mlapp
+
+# Copy application source (order: least-changed → most-changed for cache efficiency)
+COPY serving/    ./serving/
+COPY training/   ./training/
+COPY monitoring/ ./monitoring/
+
+# Create writable dirs and hand ownership to non-root user before USER switch
+RUN mkdir -p /app/models /app/data /app/logs /app/reports && \
+    chown -R mlapp:mlapp /app
+
+USER mlapp
+
+EXPOSE 8000
+
+# Healthcheck uses Python stdlib — no curl required in slim image
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD python -c \
+        "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" \
+    || exit 1
+
+CMD ["uvicorn", "serving.main:app", \
+     "--host", "0.0.0.0", \
+     "--port", "8000", \
+     "--workers", "2", \
+     "--log-level", "info"]
